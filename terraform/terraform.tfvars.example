@@ -1,0 +1,6 @@
+# Copy to ~/.local/state/nix-buildbox/terraform.tfvars (outside the repo).
+budget_email  = "you@example.com"
+nixos_release = "26.05.13297.fa1373130d5a"
+# vcpu_quota   = 8
+# budget_usd   = 500
+# idle_minutes = 30

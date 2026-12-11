@@ -1,0 +1,91 @@
+# The builder's NixOS configuration, rendered by main.tf into the
+# instance's user data. amazon-init copies it to
+# /etc/nixos/configuration.nix and switches to it on every boot. The `###`
+# line sets the root channel, pinned to one point release, so every boot
+# builds the same system. The trailing `nixos` names the channel:
+# without it amazon-init's NIX_PATH finds nothing.
+### ${channel} nixos
+{ config, modulesPath, pkgs, ... }:
+{
+  imports = [ "$${modulesPath}/virtualisation/amazon-image.nix" ];
+
+  system.stateVersion = "${state_version}";
+
+  # The sending machine's nix-daemon logs in as nixbuilder. Being trusted
+  # lets it send store paths without signatures.
+  users.users.nixbuilder = {
+    isNormalUser = true;
+    openssh.authorizedKeys.keys = [ "${builder_public_key}" ];
+  };
+
+  nix.settings = {
+    experimental-features = [ "nix-command" "flakes" ];
+    trusted-users = [ "root" "nixbuilder" ];
+    min-free = ${min_free_bytes};
+    max-free = ${max_free_bytes};
+  };
+
+  # Builds run in nix-daemon's cgroup. A low weight keeps sshd and a
+  # store ping responsive under load: in a 4 CPU VM under 16 busy loops,
+  # ssh went from 495 ms to 199 ms and a store ping from 767 ms to 347 ms.
+  systemd.services.nix-daemon.serviceConfig.CPUWeight = 20;
+
+  # Swap at half of RAM, read from /proc/meminfo at boot so any instance
+  # type gets the right size. Capped so the disk keeps nix's max-free.
+  systemd.services.buildbox-swap = {
+    description = "Swap at half of RAM";
+    wantedBy = [ "multi-user.target" ];
+    path = [ pkgs.coreutils pkgs.gawk pkgs.gnugrep pkgs.util-linux ];
+    environment.SWAP_KEEP_MIB = "${max_free_bytes / 1048576}";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      f=/var/swapfile
+      want=$(($(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 2048))
+      room=$(($(df --output=avail -m /var | tail -1) - SWAP_KEEP_MIB))
+      [ "$want" -le "$room" ] || want=$room
+      if [ "$want" -le 0 ]; then echo "buildbox-swap: no room"; exit 0; fi
+      if [ ! -f "$f" ]; then
+        fallocate -l "$want"MiB "$f"
+        chmod 600 "$f"
+        mkswap "$f"
+      fi
+      swapon --show=NAME --noheadings | grep -qxF "$f" || swapon "$f"
+    '';
+  };
+
+  services.openssh.settings.PasswordAuthentication = false;
+
+  # An open ssh session counts as busy, so a client that vanished (a
+  # laptop that slept mid-build) must be let go of: after 3 unanswered
+  # keepalives a minute apart, sshd drops it. The kernel default is
+  # about 2 h 11 min of paying for nothing.
+  services.openssh.settings.ClientAliveInterval = 60;
+  services.openssh.settings.ClientAliveCountMax = 3;
+
+  # The idle auto-down. With no build and no SSH session for
+  # ${idle_minutes} minutes the box powers itself off, which terminates it
+  # and its disk (main.tf). idle.sh says how it decides.
+  systemd.services.buildbox-idle = {
+    description = "Terminate the build box after ${idle_minutes} idle minutes";
+    path = [ pkgs.coreutils pkgs.findutils pkgs.iproute2 pkgs.systemd ];
+    environment.BUILDBOX_IDLE_MINUTES = "${idle_minutes}";
+    serviceConfig = {
+      Type = "oneshot";
+      RuntimeDirectory = "buildbox-idle";
+      RuntimeDirectoryPreserve = "yes";
+    };
+    script = ''
+${idle_script}
+    '';
+  };
+  systemd.timers.buildbox-idle = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "1min";
+      OnUnitActiveSec = "1min";
+    };
+  };
+}
